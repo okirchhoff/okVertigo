@@ -1,0 +1,189 @@
+// =============================================
+// Vertigo Effect - Dolly Zoom MEL Script
+// FINAL PERFECTED VERSION
+//
+// FEATURES:
+// - Uses a mathematically pure trigonometric calculation based on focalLength
+//   and horizontalFilmAperture, which prevents sliding at all focal lengths.
+// - Calculates projected distance using a dot product for accuracy with off-center subjects.
+// - Intelligently targets the focus point based on user selection:
+//     - Multiple objects: Focuses on their combined center.
+//     - Single object: Focuses on its pivot.
+//     - No selection: Focuses on the camera's point of interest.
+// - Uses absolute drag calculation for a smooth, immediate, lag-free response.
+// - Robust hotkey system that properly saves and restores the user's previous tool.
+//
+// HOW TO USE:
+// 1. Save this file as "vertigoTool.mel" (or similar) in your Maya scripts directory.
+// 2. Restart Maya or run `rehash` in the Script Editor to load the procedures.
+// 3. In the Hotkey Editor (Windows > Settings/Preferences > Hotkey Editor):
+//    - Assign to Hotkey PRESS: vertigoToolActivate();
+//    - Assign to Hotkey RELEASE: vertigoToolDeactivate();
+// =============================================
+
+
+// --- Global Variable Declarations ---
+global string $g_vertigoCamera;
+global vector $g_vertigoTargetPosition;
+global float  $g_initialMouseX;
+global string $g_vertigoFormerContext;
+global float  $g_initialCameraPos[];
+global vector $g_initialForwardVector;
+// -- Variables for the pure calculation --
+global float  $g_initialProjectedDistance;
+global float  $g_hAperture_mm;
+global float  $g_initial_tan_half_fov;
+
+
+// --- Helper function to get the shape node of a camera ---
+proc string getCameraShape(string $cameraTransform)
+{
+    string $shapes[] = `listRelatives -s $cameraTransform`;
+    if (size($shapes) > 0 && `nodeType $shapes[0]` == "camera") {
+        return $shapes[0];
+    }
+    return "";
+}
+
+
+// --- Main Procedure to ACTIVATE the tool (for Hotkey PRESS) ---
+global proc vertigoToolActivate()
+{
+    string $activePanel = `playblast -activeEditor`;
+    setFocus $activePanel;
+    modelEditor -e -av $activePanel;
+
+    global string $g_vertigoFormerContext;
+    $g_vertigoFormerContext = `currentCtx`;
+
+    if (`draggerContext -exists vertigoContext`) deleteUI vertigoContext;
+
+    draggerContext -pressCommand "vertigoPress"
+                   -dragCommand "vertigoDrag"
+                   -releaseCommand "vertigoRelease"
+                   -space "screen"
+                   -name "vertigo"
+                   -cursor "dolly"
+                   vertigoContext;
+
+    setToolTo vertigoContext;
+}
+
+
+// --- Main Procedure to DEACTIVATE the tool (for Hotkey RELEASE) ---
+global proc vertigoToolDeactivate()
+{
+    global string $g_vertigoFormerContext;
+    setToolTo $g_vertigoFormerContext;
+}
+
+
+// --- Dragger Context Helper Procedures ---
+
+// Procedure called on mouse button PRESS
+global proc vertigoPress()
+{
+    // Declare all global variables
+    global string $g_vertigoCamera;
+    global vector $g_vertigoTargetPosition;
+    global float  $g_initialMouseX;
+    global string $g_vertigoFormerContext;
+    global float  $g_initialCameraPos[];
+    global vector $g_initialForwardVector;
+    global float  $g_initialProjectedDistance;
+    global float  $g_hAperture_mm;
+    global float  $g_initial_tan_half_fov;
+
+    string $panel = `getPanel -withFocus`;
+    if (`getPanel -typeOf $panel` != "modelPanel") { return; }
+    $g_vertigoCamera = `modelEditor -q -camera $panel`;
+    string $cameraShape = getCameraShape($g_vertigoCamera);
+    if ($cameraShape == "") { warning "Could not find camera shape."; return; }
+
+    // --- DETERMINE THE FOCAL POINT ---
+    string $selection[] = `ls -sl`;
+    if (size($selection) > 1) {
+        float $bbox[] = `exactWorldBoundingBox $selection`;
+        $g_vertigoTargetPosition = <<($bbox[0] + $bbox[3]) / 2.0, ($bbox[1] + $bbox[4]) / 2.0, ($bbox[2] + $bbox[5]) / 2.0>>;
+    } else if (size($selection) == 1) {
+        float $targetPos[] = `xform -q -ws -rp $selection[0]`;
+        $g_vertigoTargetPosition = <<$targetPos[0], $targetPos[1], $targetPos[2]>>;
+    } else {
+        float $poi[] = `camera -q -worldCenterOfInterest $g_vertigoCamera`;
+        $g_vertigoTargetPosition = <<$poi[0], $poi[1], $poi[2]>>;
+    }
+
+    // --- STORE ALL INITIAL STATE DATA ---
+    $g_initialCameraPos = `xform -q -ws -t $g_vertigoCamera`;
+    float $cameraMatrix[] = `getAttr ($g_vertigoCamera + ".worldMatrix")`;
+    $g_initialForwardVector = unit(<<-$cameraMatrix[8], -$cameraMatrix[9], -$cameraMatrix[10]>>);
+    vector $camPosVec = <<$g_initialCameraPos[0], $g_initialCameraPos[1], $g_initialCameraPos[2]>>;
+    vector $camToTargetVec = $g_vertigoTargetPosition - $camPosVec;
+
+    // 1. Calculate the initial projected distance using the dot product
+    $g_initialProjectedDistance = dot($camToTargetVec, $g_initialForwardVector);
+
+    // 2. Get primary camera attributes
+    float $initialFocalLength = `getAttr ($cameraShape + ".focalLength")`;
+    float $hAperture_inches = `getAttr ($cameraShape + ".horizontalFilmAperture")`;
+    $g_hAperture_mm = $hAperture_inches * 25.4;
+
+    // 3. Calculate the initial tan(FOV/2) from these attributes
+    $g_initial_tan_half_fov = (0.5 * $g_hAperture_mm) / $initialFocalLength;
+
+    // 4. Store initial mouse position
+    float $anchorPoint[] = `draggerContext -query -anchorPoint vertigoContext`;
+    $g_initialMouseX = $anchorPoint[0];
+}
+
+// Procedure called during mouse DRAG
+global proc vertigoDrag()
+{
+    global string $g_vertigoCamera;
+    global vector $g_vertigoTargetPosition;
+    global float  $g_initialMouseX;
+    global float  $g_initialCameraPos[];
+    global vector $g_initialForwardVector;
+    global float  $g_initialProjectedDistance;
+    global float  $g_hAperture_mm;
+    global float  $g_initial_tan_half_fov;
+
+    float $dragPoint[] = `draggerContext -query -dragPoint vertigoContext`;
+    float $currentMouseX = $dragPoint[0];
+
+    // --- CALCULATE NEW VALUES ---
+    float $sensitivity = 0.04;
+    float $dollyAmount = ($currentMouseX - $g_initialMouseX) * $sensitivity;
+
+    float $newCameraPos[3];
+    $newCameraPos[0] = $g_initialCameraPos[0] + ($g_initialForwardVector.x * $dollyAmount);
+    $newCameraPos[1] = $g_initialCameraPos[1] + ($g_initialForwardVector.y * $dollyAmount);
+    $newCameraPos[2] = $g_initialCameraPos[2] + ($g_initialForwardVector.z * $dollyAmount);
+
+    vector $newCamPosVec = <<$newCameraPos[0], $newCameraPos[1], $newCameraPos[2]>>;
+    vector $newCamToTargetVec = $g_vertigoTargetPosition - $newCamPosVec;
+    float $newProjectedDistance = dot($newCamToTargetVec, $g_initialForwardVector);
+    
+    // Robustly check for division by zero
+    if (abs($newProjectedDistance) < 0.0001) { return; }
+
+    // 1. Calculate the new tan(FOV/2) needed to maintain the subject's size
+    float $tan_half_fov_new = $g_initial_tan_half_fov * ($g_initialProjectedDistance / $newProjectedDistance);
+
+    // If the new tan value is invalid (can happen if you dolly past the subject), exit.
+    if ($tan_half_fov_new <= 0) { return; }
+
+    // 2. Convert this new tan(FOV/2) value back into the required focal length
+    float $newFocalLength = (0.5 * $g_hAperture_mm) / $tan_half_fov_new;
+
+    // 3. Apply the transformations
+    xform -ws -t $newCameraPos[0] $newCameraPos[1] $newCameraPos[2] $g_vertigoCamera;
+    setAttr (getCameraShape($g_vertigoCamera) + ".focalLength") $newFocalLength;
+    refresh;
+}
+
+// Procedure called on mouse button RELEASE
+global proc vertigoRelease()
+{
+    // No action needed here
+}
